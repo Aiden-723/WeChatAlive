@@ -13,6 +13,8 @@ import customtkinter as ctk
 import psutil
 from tkinter import messagebox
 
+from wechatauto.accounts import account_options
+
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "bot_config.json"
@@ -21,6 +23,13 @@ RUNTIME_DIR = ROOT / ".bot-data"
 STATUS_PATH = RUNTIME_DIR / "status.json"
 PID_PATH = RUNTIME_DIR / "bot.pid"
 BOT_PATH = ROOT / "wechat_ai_bot.py"
+THINKING_MODES = {
+    "跟随模型（默认）": None,
+    "关闭思考": "disabled",
+    "开启思考（默认强度）": "enabled",
+    "高（high）": "high",
+    "最高（max）": "max",
+}
 
 BG, SIDEBAR, CARD = "#0B1220", "#0F172A", "#151F32"
 BORDER, TEXT, MUTED = "#26354F", "#F3F7FC", "#8EA1B9"
@@ -51,10 +60,20 @@ class Dashboard(ctk.CTk):
         self.geometry("1080x760")
         self.minsize(940, 680)
         self.config_data = read_json(CONFIG_PATH, {})
+        self.accounts = account_options(RUNTIME_DIR)
+        saved = self.config_data.get("listen_account")
+        if not saved and len(self.accounts) == 1:
+            saved = next(iter(self.accounts.values()))
+        self.account_var = ctk.StringVar(value=next(
+            (label for label, key in self.accounts.items() if key == saved), "请选择监听账号"))
         self.model_var = ctk.StringVar(value=self.config_data.get("model", ""))
+        self.thinking_var = ctk.StringVar(value=next(
+            (label for label, mode in THINKING_MODES.items() if mode == self.config_data.get("thinking")),
+            next(iter(THINKING_MODES))))
         self.base_url_var = ctk.StringVar(value=self.config_data.get("base_url", ""))
         self.temperature_var = ctk.DoubleVar(value=float(self.config_data.get("temperature", 0.7)))
-        self.context_var = ctk.IntVar(value=int(self.config_data.get("context_rounds", 4)))
+        self.context_var = ctk.IntVar(value=int(self.config_data.get("context_rounds", 12)))
+        self.search_var = ctk.BooleanVar(value=self.config_data.get("web_search_enabled", True))
         self.max_chars_var = ctk.StringVar(value=str(self.config_data.get("max_reply_chars", 1500)))
         self.group_var = ctk.StringVar(value=self.config_data.get("group_name", "示例群聊"))
         self.scope_var = ctk.StringVar(value=(
@@ -114,7 +133,7 @@ class Dashboard(ctk.CTk):
         privacy.grid(row=9, column=0, sticky="sew", padx=14, pady=18)
         ctk.CTkLabel(privacy, text="隐私模式", text_color=BLUE,
                      font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=13, pady=(12, 3))
-        ctk.CTkLabel(privacy, text="只把真正的 @ 消息\n发送给所选模型",
+        ctk.CTkLabel(privacy, text="仅 @ 时调用模型\n附近期群聊、记忆和关联图",
                      text_color=MUTED, justify="left",
                      font=("Microsoft YaHei UI", 10)).pack(anchor="w", padx=13, pady=(0, 12))
 
@@ -199,7 +218,7 @@ class Dashboard(ctk.CTk):
         return page
 
     def _model_page(self):
-        page, head = self._page("模型设置", "填写模型 ID，并调整回答风格和短期记忆")
+        page, head = self._page("模型设置", "被 @ 时附带最近 50 条群聊、个人对话和本地长期笔记。个人轮数设为 0 只关闭个人对话记忆。")
         form = self._card(page)
         form.grid(row=1, column=0, sticky="new", padx=30)
         form.grid_columnconfigure(1, weight=1)
@@ -220,7 +239,7 @@ class Dashboard(ctk.CTk):
                       progress_color=GREEN, command=lambda v: self.temp_value.configure(text=f"{v:.1f}")).grid(row=0, column=0, sticky="ew")
         self.temp_value.grid(row=0, column=1, padx=(12, 0))
 
-        self._row_label(form, 3, "记忆轮数")
+        self._row_label(form, 3, "个人轮数")
         ctx_line = ctk.CTkFrame(form, fg_color="transparent")
         ctx_line.grid(row=3, column=1, sticky="ew", padx=(12, 24), pady=9)
         ctx_line.grid_columnconfigure(0, weight=1)
@@ -234,8 +253,17 @@ class Dashboard(ctk.CTk):
         ctk.CTkEntry(form, textvariable=self.max_chars_var, height=40,
                      fg_color="#0E1727", border_color=BORDER,
                      placeholder_text="100 – 4000").grid(row=4, column=1, sticky="ew", padx=(12, 24), pady=9)
+        self._row_label(form, 5, "思考强度")
+        ctk.CTkOptionMenu(form, variable=self.thinking_var, values=list(THINKING_MODES),
+                          height=40, fg_color="#26364F", button_color="#314663",
+                          button_hover_color="#3B5576").grid(row=5, column=1, sticky="ew", padx=(12, 24), pady=9)
         actions = ctk.CTkFrame(form, fg_color="transparent")
-        actions.grid(row=5, column=1, sticky="e", padx=24, pady=(16, 24))
+        self._row_label(form, 6, "联网搜索")
+        ctk.CTkCheckBox(form, text="由模型按需搜索（仅百度千帆 V2，可能额外计费）",
+                        variable=self.search_var, fg_color=GREEN, hover_color=GREEN_HOVER,
+                        border_color=BORDER, text_color=MUTED).grid(
+                            row=6, column=1, sticky="w", padx=(12, 24), pady=9)
+        actions.grid(row=7, column=1, sticky="e", padx=24, pady=(16, 24))
         self._action_button(actions, "保存", self.save_settings, "#26364F", "#334968").pack(side="left", padx=5)
         self._action_button(actions, "保存并重启", self.save_and_restart, GREEN, GREEN_HOVER, "#04170C", 112).pack(side="left", padx=5)
         return page
@@ -274,29 +302,34 @@ class Dashboard(ctk.CTk):
         card.grid(row=1, column=0, sticky="new", padx=30)
         card.grid_columnconfigure(1, weight=1)
         self._form_title(card, "微信与模型", "API Key 只保存在本机，不会显示在界面中")
-        self._row_label(card, 1, "回复范围")
+        self._row_label(card, 1, "监听账号")
+        ctk.CTkOptionMenu(card, variable=self.account_var,
+                          values=list(self.accounts) or ["未找到微信账号"], height=40,
+                          fg_color="#26364F", button_color="#314663",
+                          button_hover_color="#3B5576").grid(row=1, column=1, sticky="ew", padx=(12, 24), pady=5)
+        self._row_label(card, 2, "回复范围")
         ctk.CTkOptionMenu(card, variable=self.scope_var,
                           values=["所有微信群", "指定群聊"], height=40,
                           fg_color="#26364F", button_color="#314663",
-                          button_hover_color="#3B5576").grid(row=1, column=1, sticky="ew", padx=(12, 24), pady=9)
-        self._row_label(card, 2, "指定群名")
+                          button_hover_color="#3B5576").grid(row=2, column=1, sticky="ew", padx=(12, 24), pady=5)
+        self._row_label(card, 3, "指定群名")
         ctk.CTkEntry(card, textvariable=self.group_var, height=40,
                      placeholder_text="仅在‘指定群聊’模式下使用",
-                     fg_color="#0E1727", border_color=BORDER).grid(row=2, column=1, sticky="ew", padx=(12, 24), pady=9)
-        self._row_label(card, 3, "模型接口")
+                     fg_color="#0E1727", border_color=BORDER).grid(row=3, column=1, sticky="ew", padx=(12, 24), pady=5)
+        self._row_label(card, 4, "模型接口")
         ctk.CTkEntry(card, textvariable=self.base_url_var, height=40,
                      placeholder_text="例如：https://.../v1",
                      fg_color="#0E1727", border_color=BORDER).grid(
-                         row=3, column=1, sticky="ew", padx=(12, 24), pady=9)
-        self._row_label(card, 4, "API Key")
+                         row=4, column=1, sticky="ew", padx=(12, 24), pady=5)
+        self._row_label(card, 5, "API Key")
         ctk.CTkEntry(card, textvariable=self.key_var, show="●", height=40,
                      placeholder_text="已配置；留空则不修改", fg_color="#0E1727",
-                     border_color=BORDER).grid(row=4, column=1, sticky="ew", padx=(12, 24), pady=9)
+                     border_color=BORDER).grid(row=5, column=1, sticky="ew", padx=(12, 24), pady=5)
         self.connection_status = ctk.CTkLabel(card, text="连接状态：等待检测",
                                               text_color=MUTED, anchor="w")
-        self.connection_status.grid(row=5, column=1, sticky="ew", padx=(12, 24), pady=9)
+        self.connection_status.grid(row=6, column=1, sticky="ew", padx=(12, 24), pady=5)
         actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.grid(row=6, column=1, sticky="e", padx=24, pady=(14, 24))
+        actions.grid(row=7, column=1, sticky="e", padx=24, pady=(14, 24))
         self._action_button(actions, "测试 API", self.test_api, "#26364F", "#334968", width=100).pack(side="left", padx=5)
         self._action_button(actions, "保存并重启", self.save_and_restart, GREEN, GREEN_HOVER, "#04170C", 112).pack(side="left", padx=5)
 
@@ -306,10 +339,10 @@ class Dashboard(ctk.CTk):
         ctk.CTkLabel(note, text="最小化与运行说明", text_color=BLUE,
                      font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=18, pady=(15, 4))
         ctk.CTkLabel(note, justify="left", text_color=MUTED,
-                     text="• 最小化到任务栏：可以继续监听，回复时自动恢复微信\n"
-                          "• 关闭到托盘：可能无法找到发送窗口，不建议\n"
-                          "• Windows 锁屏：无法操作微信发送消息\n"
-                          "• 回复时微信会短暂切到前台，这是当前自动化方案的限制").pack(anchor="w", padx=18, pady=(0, 15))
+                     text="• 后台控件发送，不操作鼠标、键盘或剪贴板\n"
+                          "• 跨群回复会切换微信内部会话，请保留目标群在会话列表中\n"
+                          "• 目标群已有草稿时跳过回复\n"
+                          "• 最小化、关闭到托盘或锁屏后，控件可能不可用").pack(anchor="w", padx=18, pady=(0, 15))
         return page
 
     def _card(self, parent, radius=18):
@@ -346,7 +379,8 @@ class Dashboard(ctk.CTk):
             label.configure(text=str(data.get(key, 0)))
         self.hero_title.configure(text=str(data.get("group_name", self.group_var.get())))
         model_text = data.get("model") or self.model_var.get() or "未配置模型"
-        self.hero_subtitle.configure(text=f"仅原生 @ 触发  ·  {model_text}")
+        account = data.get("account_name") if running else self.account_var.get().split("  ·  ")[0]
+        self.hero_subtitle.configure(text=f"{account or '正在核实账号'}  ·  仅原生 @ 触发  ·  {model_text}")
         for key, label in self.detail_labels.items():
             label.configure(text=str(data.get(key) or "-"))
         api_status = str(data.get("api_status") or "等待检测")
@@ -363,6 +397,9 @@ class Dashboard(ctk.CTk):
         return temperature, context_rounds, max_chars
 
     def save_settings(self):
+        if self.account_var.get() not in self.accounts:
+            messagebox.showerror("设置有误", "请先在连接信息中选择监听账号。")
+            return False
         try:
             temperature, context_rounds, max_chars = self._validated_config()
         except ValueError:
@@ -370,6 +407,9 @@ class Dashboard(ctk.CTk):
             return False
         data = read_json(CONFIG_PATH, {})
         data.update(model=self.model_var.get().strip(),
+                    thinking=THINKING_MODES[self.thinking_var.get()],
+                    web_search_enabled=bool(self.search_var.get()),
+                    listen_account=self.accounts[self.account_var.get()],
                     base_url=self.base_url_var.get().strip(),
                     group_name=self.group_var.get().strip() or "示例群聊",
                     reply_scope="all_groups" if self.scope_var.get() == "所有微信群" else "selected_group",
