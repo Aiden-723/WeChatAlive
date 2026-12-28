@@ -24,8 +24,9 @@ from pathlib import Path
 import psutil
 
 from wechatauto import WeChatDB
+from wechatauto.accounts import selected_account
 from wechatauto.db import Listener
-from wechatauto.guia import quick_send
+from wechatauto.background import check_account_window, send_group_text
 
 
 ROOT = Path(__file__).resolve().parent
@@ -228,11 +229,18 @@ def ask_model(settings: dict, api_key: str, history: deque, prompt: str) -> str:
     messages = [{"role": "system", "content": settings["system_prompt"]}]
     messages.extend(history)
     messages.append({"role": "user", "content": prompt})
-    body = json.dumps({
+    params = {
         "model": settings["model"],
         "messages": messages,
         "temperature": float(settings.get("temperature", 0.7)),
-    }, ensure_ascii=False).encode("utf-8")
+    }
+    thinking = settings.get("thinking")
+    if thinking in ("enabled", "disabled"):
+        params["thinking"] = {"type": thinking}
+    elif thinking in ("high", "max"):
+        params["thinking"] = {"type": "enabled"}
+        params["reasoning_effort"] = thinking
+    body = json.dumps(params, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
         data=body,
@@ -250,27 +258,39 @@ def ask_model(settings: dict, api_key: str, history: deque, prompt: str) -> str:
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"模型接口返回 HTTP {exc.code}: {detail}") from exc
-    answer = payload["choices"][0]["message"]["content"].strip()
+    answer = (payload["choices"][0]["message"].get("content") or "").strip()
+    if not answer:
+        raise RuntimeError("模型没有返回有效正文")
     return answer[: int(settings["max_reply_chars"])]
 
 
-def build_db() -> WeChatDB:
+def build_db(settings: dict) -> WeChatDB:
+    account = selected_account(settings)
     RUNTIME_DIR.mkdir(exist_ok=True)
     key_dir = RUNTIME_DIR / "keys"
     key_dir.mkdir(exist_ok=True)
     os.environ["WECHATAUTO_KEYS_DIR"] = str(key_dir)
-    return WeChatDB(
-        workdir=str(RUNTIME_DIR / "db-cache"),
-        keys_file=str(RUNTIME_DIR / "db-cache" / "keys.json"),
+    db = WeChatDB(
+        account=account["account"],
+        workdir=str(RUNTIME_DIR / "db-cache" / account["account"]),
     )
+    if db.account != account["account"] or db.get_self_info()["username"] != account["wxid"]:
+        raise RuntimeError("监听账号校验失败，已阻止切换到其他账号")
+    return db
 
 
 def check_only(settings: dict) -> int:
-    db = build_db()
+    try:
+        check_account_window(selected_account(settings)["path"])
+    except RuntimeError as exc:
+        print(json.dumps({"account_ready": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    db = build_db(settings)
     all_groups = settings.get("reply_scope") == "all_groups"
     group_id = db.group_name_to_id(settings["group_name"]) if not all_groups else None
     info = db.get_self_info()
     report = {
+        "listen_account": info.get("nick_name"),
         "account_ready": bool(info.get("username") and info.get("nick_name")),
         "target_group_found": bool(db.get_groups()) if all_groups else bool(group_id),
         "reply_scope": "all_groups" if all_groups else "selected_group",
@@ -313,7 +333,14 @@ def run_bot(settings: dict) -> int:
     RUNTIME_DIR.mkdir(exist_ok=True)
     pid_path.write_text(str(os.getpid()), encoding="ascii")
 
-    db = build_db()
+    try:
+        check_account_window(selected_account(settings)["path"])
+        db = build_db(settings)
+    except Exception as exc:
+        update_status(running=False, pid=0, last_activity="监听账号启动失败", last_error=str(exc)[:300])
+        pid_path.unlink(missing_ok=True)
+        return 1
+    watermark = str(RUNTIME_DIR / f"listener_watermark_{db.account}.json")
     group_name = settings["group_name"]
     all_groups = settings.get("reply_scope") == "all_groups"
     group_id = None if all_groups else db.group_name_to_id(group_name)
@@ -341,24 +368,31 @@ def run_bot(settings: dict) -> int:
         try:
             sender = current_group_id + ":" + str(message.get("sender_username") or message.get("sender_id") or "群成员")
             print("收到一条 @ 消息，正在调用模型……", flush=True)
-            answer = ask_model(settings, api_key, histories[sender], prompt)
-            if not claim_message(current_group_id, message):
+            started = time.monotonic()
+            try:
+                answer = ask_model(settings, api_key, histories[sender], prompt)
+            except Exception:
+                update_status(api_status="模型调用失败")
+                raise
+            print(f"模型耗时 {time.monotonic() - started:.2f} 秒", flush=True)
+            claim_group = db.account + "|" + current_group_id
+            if not claim_message(claim_group, message):
                 update_status(last_activity="已拦截一条重复消息")
                 print("已拦截重复消息。", flush=True)
                 return
-            if not claim_outbound(current_group_id, answer):
+            if not claim_outbound(claim_group, answer):
                 update_status(last_activity="已拦截一条重复回答")
                 print("已拦截重复回答。", flush=True)
                 return
             update_status(api_status="连接正常", last_activity="模型已生成回答")
-            target_group_name = group_names.get(current_group_id) or current_group_id
             with send_lock:
-                # WeChat 4.x can write the sent message to its database late.
-                # Treat the completed UI send as final; database verification can
-                # falsely fail after the message is already visible and cause a retry.
-                sent = quick_send(answer, target_group_name, verify=False)
-            if not sent.is_success:
-                raise RuntimeError("微信回复失败：" + str(sent["message"]))
+                target_group_name = group_names.get(current_group_id)
+                if not target_group_name or list(group_names.values()).count(target_group_name) > 1:
+                    raise RuntimeError("无法唯一确定目标群名，已取消回复")
+                try:
+                    send_group_text(target_group_name, answer, account_dir=db.account_dir)
+                except Exception as exc:
+                    raise RuntimeError(f"微信发送失败：{exc}") from exc
             if history_items:
                 histories[sender].append({"role": "user", "content": prompt})
                 histories[sender].append({"role": "assistant", "content": answer})
@@ -374,7 +408,7 @@ def run_bot(settings: dict) -> int:
             on_message,
             group_names,
             interval=1.0,
-            watermark_file=str(RUNTIME_DIR / "listener_watermark.json"),
+            watermark_file=watermark,
             max_retries=0,
         )
         listener.discover_groups()
@@ -382,7 +416,7 @@ def run_bot(settings: dict) -> int:
         listener = Listener(
             db,
             interval=1.0,
-            watermark_file=str(RUNTIME_DIR / "listener_watermark.json"),
+            watermark_file=watermark,
             max_retries=0,
         )
         group_names[group_id] = group_name
@@ -393,6 +427,7 @@ def run_bot(settings: dict) -> int:
     try:
         update_status(
             running=True,
+            account_name=self_info.get("nick_name") or db.wxid,
             pid=os.getpid(),
             started_at=time.strftime("%Y-%m-%d %H:%M:%S"),
             group_name="所有微信群" if all_groups else group_name,
