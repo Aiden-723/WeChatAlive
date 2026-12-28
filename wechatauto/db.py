@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import re
+import xml.etree.ElementTree as ET
 import shutil
 import sqlite3
 import struct
@@ -461,6 +462,69 @@ def _zstd_decompress(zstd, content: bytes) -> Optional[str]:
     except Exception:
         return None
 
+
+
+def _mention_targets(source):
+    """只读取本条消息的原生 @ 目标，不扫描正文或引用中的旧标记。"""
+    if isinstance(source, bytes):
+        if source.startswith(b"\x28\xb5\x2f\xfd"):
+            source = _zstd_decompress(_get_zstd_module(), source)
+        else:
+            source = source.decode("utf-8", "ignore")
+    if not source or "<atuserlist" not in source or "<!DOCTYPE" in source:
+        return None
+    try:
+        targets = ET.fromstring(source).findtext("atuserlist")
+    except ET.ParseError:
+        return None
+    return [s.strip() for s in targets.split(",") if s.strip()] if targets is not None else None
+
+
+def _image_identity(content, timestamp):
+    """只保留图片的内容标识和原消息时间，不传递媒体 XML。"""
+    if not isinstance(content, str) or "<img " not in content:
+        return None
+    try:
+        when = int(timestamp)
+    except (TypeError, ValueError):
+        return None
+    if not 0 < when < 4102444800:
+        return None
+    tag = re.search(r"<img\s+[^>]+>", content)
+    if not tag:
+        return None
+    digests = re.findall(r'\s(?:md5|originsourcemd5)="([a-fA-F0-9]{32})"', tag[0])
+    if digests:
+        return when, tuple(d.lower() for d in digests)
+    return None
+
+
+def _reply_fields(content):
+    """微信 type 57 的 title 是新发言，refermsg 只是被引用的上下文。"""
+    if not isinstance(content, str) or "<appmsg" not in content or "<!DOCTYPE" in content:
+        return {}
+    try:
+        root = ET.fromstring(content[content.index("<"):].strip())
+    except ET.ParseError:
+        return {}
+    app = root.find("appmsg") if root.tag == "msg" else root
+    if app is None or app.tag != "appmsg" or app.findtext("type") != "57":
+        return {}
+    ref = app.find("refermsg")
+    if ref is None:
+        return {}
+    kind = ref.findtext("type")
+    if kind == "1":
+        quote = (ref.findtext("content") or "")[:500]
+    elif kind == "3":
+        quote = "[引用图片，未提供图片内容，不能判断画面]"
+    else:
+        quote = "[引用非文本消息]"
+    fields = {"reply_title": app.findtext("title") or "", "quoted_content": quote}
+    if kind == "3":
+        fields["quoted_image_id"] = ref.findtext("svrid") or ""
+        fields["image_identity"] = _image_identity(ref.findtext("content"), ref.findtext("createtime"))
+    return fields
 
 
 def _find_account_dirs(db_dir: str) -> List[str]:
@@ -1635,10 +1699,15 @@ class WeChatDB:
         rows = []
         for conn, table in tables:
             try:
+                # real_sender_id 属于当前消息分片，不能用媒体资源库的同号记录。
+                has_names = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id' COLLATE NOCASE"
+                ).fetchone()
+                sender = "(SELECT user_name FROM Name2Id WHERE rowid=msg.real_sender_id)" if has_names else "NULL"
                 rows += conn.execute(
                     "SELECT local_id, local_type, real_sender_id, create_time, "
                     "message_content, source, packed_info_data, compress_content, "
-                    "server_id, sort_seq FROM %s %s" % (table, sql_ext),
+                    "server_id, sort_seq, %s AS sender_username FROM %s AS msg %s" % (sender, table, sql_ext),
                     params,
                 ).fetchall()
             except sqlite3.DatabaseError:
@@ -1655,6 +1724,16 @@ class WeChatDB:
             return []
         rows.sort(key=lambda r: r["sort_seq"], reverse=True)
         return [self._msg_row_to_dict(r) for r in rows[offset:offset + limit]]
+
+    def messages_before(self, user: str, seq: int, limit: int = 50) -> List[dict]:
+        """按时间正序返回指定消息之前的记录，各分片先截取再合并。"""
+        rows = self._run_msg_query(
+            user, lambda tables: self._shard_rows(
+                tables, "WHERE sort_seq < ? ORDER BY sort_seq DESC LIMIT ?", (seq, limit)
+            ),
+        ) or []
+        rows.sort(key=lambda r: r["sort_seq"], reverse=True)
+        return [self._msg_row_to_dict(row) for row in reversed(rows[:limit])]
 
     def get_message_rows_for_media(self, user: str, local_id: int) -> List[dict]:
         """返回跨分片 local_id 命中的全部消息行（供媒体分发判定类型）。
@@ -1715,13 +1794,7 @@ class WeChatDB:
         row.sort(key=lambda r: r["sort_seq"], reverse=True)
         row = row[0]
         sender_id = row["real_sender_id"]
-        sender_username = ""
-        if sender_id and sender_id != 2:
-            sender_index = self._sender_id_index()
-            sender_username = sender_index.get(int(sender_id), "")
-            if not sender_username:
-                # fallback: 尝试从 contact.db 获取昵称
-                sender_username = self.get_nickname(str(sender_id))
+        sender_username = row["sender_username"] or ""
         return {
             "local_id": row["local_id"],
             "local_type": row["local_type"],
@@ -1788,21 +1861,25 @@ class WeChatDB:
                 if cc_text != placeholder:
                     content = cc_text
         sender_id = r["real_sender_id"]
-        sender_username = ""
-        if sender_id and sender_id != 2:
-            sender_index = self._sender_id_index()
-            sender_username = sender_index.get(int(sender_id), "")
-            if not sender_username:
-                # fallback: 尝试从 contact.db 获取昵称
-                sender_username = self.get_nickname(str(sender_id))
+        sender_username = r["sender_username"] or ""
+        extra = _reply_fields(content) if mtype == MSG_TYPE_NAMES.get(49) else {}
+        if mtype == "图片":
+            extra["image_id"] = str(r["server_id"] or "")
+            extra["image_identity"] = _image_identity(content, r["create_time"])
+        if (extra or mtype == "文本") and isinstance(content, str) and "@" in content:
+            targets = _mention_targets(r["source"])
+            if targets is not None:
+                extra["mention_targets"] = targets
         return {
             "local_id": r["local_id"],
             "type": mtype,
+            "is_self": sender_username == self.wxid if sender_username else sender_id == 2,
             "sender_id": sender_id,
             "sender_username": sender_username,
             "create_time": r["create_time"],
             "content": content,
             "sort_seq": r["sort_seq"],
+            **extra,
         }
 
     @staticmethod

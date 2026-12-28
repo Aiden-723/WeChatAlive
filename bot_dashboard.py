@@ -72,7 +72,8 @@ class Dashboard(ctk.CTk):
             next(iter(THINKING_MODES))))
         self.base_url_var = ctk.StringVar(value=self.config_data.get("base_url", ""))
         self.temperature_var = ctk.DoubleVar(value=float(self.config_data.get("temperature", 0.7)))
-        self.context_var = ctk.IntVar(value=int(self.config_data.get("context_rounds", 4)))
+        self.context_var = ctk.IntVar(value=int(self.config_data.get("context_rounds", 12)))
+        self.search_var = ctk.BooleanVar(value=self.config_data.get("web_search_enabled", True))
         self.max_chars_var = ctk.StringVar(value=str(self.config_data.get("max_reply_chars", 1500)))
         self.group_var = ctk.StringVar(value=self.config_data.get("group_name", "示例群聊"))
         self.scope_var = ctk.StringVar(value=(
@@ -132,7 +133,7 @@ class Dashboard(ctk.CTk):
         privacy.grid(row=9, column=0, sticky="sew", padx=14, pady=18)
         ctk.CTkLabel(privacy, text="隐私模式", text_color=BLUE,
                      font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=13, pady=(12, 3))
-        ctk.CTkLabel(privacy, text="只把真正的 @ 消息\n发送给所选模型",
+        ctk.CTkLabel(privacy, text="仅 @ 时调用模型\n附近期群聊、记忆和关联图",
                      text_color=MUTED, justify="left",
                      font=("Microsoft YaHei UI", 10)).pack(anchor="w", padx=13, pady=(0, 12))
 
@@ -217,7 +218,7 @@ class Dashboard(ctk.CTk):
         return page
 
     def _model_page(self):
-        page, head = self._page("模型设置", "填写模型 ID，并调整回答风格和短期记忆")
+        page, head = self._page("模型设置", "被 @ 时附带最近 50 条群聊、个人对话和本地长期笔记。个人轮数设为 0 只关闭个人对话记忆。")
         form = self._card(page)
         form.grid(row=1, column=0, sticky="new", padx=30)
         form.grid_columnconfigure(1, weight=1)
@@ -238,7 +239,7 @@ class Dashboard(ctk.CTk):
                       progress_color=GREEN, command=lambda v: self.temp_value.configure(text=f"{v:.1f}")).grid(row=0, column=0, sticky="ew")
         self.temp_value.grid(row=0, column=1, padx=(12, 0))
 
-        self._row_label(form, 3, "记忆轮数")
+        self._row_label(form, 3, "个人轮数")
         ctx_line = ctk.CTkFrame(form, fg_color="transparent")
         ctx_line.grid(row=3, column=1, sticky="ew", padx=(12, 24), pady=9)
         ctx_line.grid_columnconfigure(0, weight=1)
@@ -257,7 +258,12 @@ class Dashboard(ctk.CTk):
                           height=40, fg_color="#26364F", button_color="#314663",
                           button_hover_color="#3B5576").grid(row=5, column=1, sticky="ew", padx=(12, 24), pady=9)
         actions = ctk.CTkFrame(form, fg_color="transparent")
-        actions.grid(row=6, column=1, sticky="e", padx=24, pady=(16, 24))
+        self._row_label(form, 6, "联网搜索")
+        ctk.CTkCheckBox(form, text="由模型按需搜索（仅百度千帆 V2，可能额外计费）",
+                        variable=self.search_var, fg_color=GREEN, hover_color=GREEN_HOVER,
+                        border_color=BORDER, text_color=MUTED).grid(
+                            row=6, column=1, sticky="w", padx=(12, 24), pady=9)
+        actions.grid(row=7, column=1, sticky="e", padx=24, pady=(16, 24))
         self._action_button(actions, "保存", self.save_settings, "#26364F", "#334968").pack(side="left", padx=5)
         self._action_button(actions, "保存并重启", self.save_and_restart, GREEN, GREEN_HOVER, "#04170C", 112).pack(side="left", padx=5)
         return page
@@ -402,6 +408,7 @@ class Dashboard(ctk.CTk):
         data = read_json(CONFIG_PATH, {})
         data.update(model=self.model_var.get().strip(),
                     thinking=THINKING_MODES[self.thinking_var.get()],
+                    web_search_enabled=bool(self.search_var.get()),
                     listen_account=self.accounts[self.account_var.get()],
                     base_url=self.base_url_var.get().strip(),
                     group_name=self.group_var.get().strip() or "示例群聊",
